@@ -18,9 +18,9 @@ from . import genie
 from .schemas import AddItem, Login, Profile, Register, SetQuantity
 
 @asynccontextmanager
+@asynccontextmanager
 async def lifespan(_):
-    Base.metadata.create_all(engine)
-    async with mcp_starlette.router.lifespan_context(mcp_starlette):  # MCP session manager
+    async with mcp_starlette.router.lifespan_context(mcp_starlette):
         yield
 
 
