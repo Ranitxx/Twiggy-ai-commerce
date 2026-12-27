@@ -565,7 +565,7 @@ def chat(
             "security_blocked": True,
         }
 
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
 
     if not api_key:
         raise HTTPException(
