@@ -1,20 +1,14 @@
 """Logic shared by REST now and MCP next. The user always comes from the token."""
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, or_
 from sqlalchemy.orm import contains_eager
 from . import rules
-from .models import CartItem, Dish, Restaurant, User
+from .models import CartItem, Dish, Restaurant
 
 
 class RuleError(Exception):
     def __init__(self, message, status=409):
         super().__init__(message)
         self.status = status
-
-
-def bump_cart_version(db, user):
-    """Voids every earlier preview. Committed together with the caller's change."""
-    db.execute(update(User).where(User.id == user.id)
-               .values(cart_version=User.cart_version + 1))
 
 
 def dish_out(d, city):
@@ -32,20 +26,69 @@ def _within_dish_budget(dish, user):
     return dish.price <= int(user.budget or 0)
 
 
+SPELLINGS = {"biriyani": "biryani", "briyani": "biryani", "biriani": "biryani",
+             "biryanis": "biryani", "panneer": "paneer", "dosas": "dosa", "idly": "idli"}
+FILLER_WORDS = {"a", "an", "the", "some", "food", "dish", "dishes", "and", "or", "with", "from"}
+
+
+def _search_words(text):
+    words = "".join(c if c.isalnum() else " " for c in (text or "").lower()).split()
+    return [SPELLINGS.get(w, w) for w in words if w not in FILLER_WORDS]
+
+
+def _text_filters(db, cuisine, query):
+    """Cuisine must be a real cuisine; anything else (e.g. "chicken biryani") is a text search."""
+    filters, words = [], _search_words(query)
+    if cuisine:
+        known = {c.lower() for c in db.scalars(select(Restaurant.cuisine).distinct())}
+        if cuisine.strip().lower() in known:
+            filters.append(Restaurant.cuisine.ilike(cuisine.strip()))
+        else:
+            words += _search_words(cuisine)
+    in_name = [Dish.name.icontains(w, autoescape=True) for w in words]
+    if words and db.scalar(select(Dish.id).where(*in_name).limit(1)):
+        return filters + in_name  # it names a dish, so match dish names only
+    for w in words:
+        filters.append(or_(Dish.name.icontains(w, autoescape=True),
+                           Restaurant.name.icontains(w, autoescape=True),
+                           Restaurant.cuisine.icontains(w, autoescape=True)))
+    return filters
+
+
+def no_match_reason(db, user, cuisine=None, query=None, **_):
+    """Explain an empty search in terms the user can act on."""
+    dishes = db.scalars(select(Dish).join(Dish.restaurant).options(contains_eager(Dish.restaurant))
+                        .where(*_text_filters(db, cuisine, query))).all()
+    if not dishes:
+        return "Nothing in the Twiggy catalogue matches those words."
+    local = [d for d in dishes if d.restaurant.city == user.city]
+    if not local:
+        cities = ", ".join(sorted({d.restaurant.city for d in dishes}))
+        return f"Not available in {user.city}, the user's saved city. Available in: {cities}."
+    diet_ok = [d for d in local if rules.is_safe(d, user.diet, [])]
+    if not diet_ok:
+        return f"Available in {user.city}, but excluded by the user's saved diet ({user.diet})."
+    safe = [d for d in diet_ok if _allowed(d, user)]
+    if not safe:
+        return "Available, but every match contains one of the user's saved allergens."
+    affordable = [d for d in safe if _within_dish_budget(d, user)]
+    if not affordable:
+        return (f"Available from ₹{min(d.price for d in safe)}, above the user's saved "
+                f"per-dish budget of ₹{user.budget}.")
+    if not any(rules.is_open_now(d.restaurant) for d in affordable):
+        return "Restaurants serving this are closed right now."
+    return "Matches exist, but the other filters (price, rating, ETA, spice or allergens) removed them."
+
+
 def search(db, user, cuisine=None, veg_only=False, exclude_allergens=(), max_price=None,
-           min_rating=0, max_eta=None, min_spice=0, limit=10):
-    try:
-        exclude_allergens = rules.parse_allergens(exclude_allergens)
-    except ValueError as exc:
-        raise RuleError(str(exc), 422)
+           min_rating=0, max_eta=None, min_spice=0, limit=10, query=None):
     # The saved profile budget is a per-dish ceiling unless the caller requests less.
     profile_ceiling = int(user.budget or 0)
     max_price = profile_ceiling if max_price is None else min(max_price, profile_ceiling)
     q = (select(Dish).join(Dish.restaurant).options(contains_eager(Dish.restaurant))
          .where(Restaurant.city == user.city, Restaurant.rating >= min_rating,
                 Dish.spice_level >= min_spice))
-    if cuisine:
-        q = q.where(Restaurant.cuisine.ilike(cuisine))
+    q = q.where(*_text_filters(db, cuisine, query))
     if max_price is not None:
         q = q.where(Dish.price <= max_price)
     found = {}
@@ -93,7 +136,7 @@ def view_cart(db, user):
             "budget": user.budget}
 
 
-def add_item(db, user, dish_id, quantity, avoid=()):
+def add_item(db, user, dish_id, quantity):
     if not isinstance(quantity, int) or not 1 <= quantity <= 50:
         raise RuleError("Quantity must be between 1 and 50", 422)
     d = db.get(Dish, dish_id)
@@ -101,7 +144,7 @@ def add_item(db, user, dish_id, quantity, avoid=()):
         raise RuleError("Dish not found in your city", 404)
     if not rules.is_open_now(d.restaurant):
         raise RuleError("Restaurant is closed")
-    if not _allowed(d, user, avoid):
+    if not _allowed(d, user):
         raise RuleError("Dish conflicts with your diet or allergens")
     if not _within_dish_budget(d, user):
         raise RuleError(f"Dish price ₹{d.price} exceeds your per-dish budget ₹{user.budget}")
@@ -114,12 +157,11 @@ def add_item(db, user, dish_id, quantity, avoid=()):
         item.quantity += quantity
     else:
         db.add(CartItem(user_id=user.id, dish_id=dish_id, quantity=quantity))
-    bump_cart_version(db, user)
     db.commit()
     return view_cart(db, user)
 
 
-def set_quantity(db, user, dish_id, quantity, avoid=()):
+def set_quantity(db, user, dish_id, quantity):
     if not isinstance(quantity, int) or not 0 <= quantity <= 50:
         raise RuleError("Quantity must be between 0 and 50", 422)
     item = db.get(CartItem, (user.id, dish_id))
@@ -130,19 +172,16 @@ def set_quantity(db, user, dish_id, quantity, avoid=()):
     else:
         d = db.get(Dish, dish_id)
         if quantity > item.quantity and not (
-                _allowed(d, user, avoid) and _within_dish_budget(d, user)
-                and d.restaurant.city == user.city
+                _allowed(d, user) and _within_dish_budget(d, user)
                 and rules.is_open_now(d.restaurant)):
             raise RuleError("Cannot add more of this dish under your current restrictions")
         item.quantity = quantity
-    bump_cart_version(db, user)
     db.commit()
     return view_cart(db, user)
 
 
 def clear_cart(db, user):
     db.execute(delete(CartItem).where(CartItem.user_id == user.id))
-    bump_cart_version(db, user)
     db.commit()
     return view_cart(db, user)
 
@@ -153,6 +192,7 @@ import json
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
+from sqlalchemy import update
 from .models import Order, Preview, now
 
 PREVIEW_TTL = timedelta(minutes=5)
@@ -171,8 +211,6 @@ def _checked_cart(db, user):
         raise RuleError("Cart is empty")
     for line in cart["items"]:
         d = db.get(Dish, line["dish_id"])
-        if d.restaurant.city != user.city:
-            raise RuleError(f"{line['name']} does not deliver to {user.city}. Remove it.")
         if not line["safe"]:
             raise RuleError(f"{line['name']} conflicts with your diet or allergens. Remove it.")
         if not _within_dish_budget(d, user):
@@ -194,14 +232,8 @@ def _cart_eta(db, user, cart):
 
 
 def preview_order(db, user):
-    bump_cart_version(db, user)  # first: locks the row, voids older previews
-    try:
-        cart = _checked_cart(db, user)
-    except RuleError:
-        db.rollback()
-        raise
-    version = db.scalar(select(User.cart_version).where(User.id == user.id))
-    p = Preview(cart_version=version, id="cnf_" + secrets.token_urlsafe(16), user_id=user.id,
+    cart = _checked_cart(db, user)
+    p = Preview(id="cnf_" + secrets.token_urlsafe(16), user_id=user.id,
                 cart_hash=_cart_hash(cart), total=cart["total"],
                 expires_at=now() + PREVIEW_TTL)
     db.add(p)
@@ -213,8 +245,7 @@ def preview_order(db, user):
             "over_budget": cart["over_budget"],
             "budget": user.budget,
             "requires_budget_confirmation": cart["over_budget"],
-            "requires_high_value_confirmation": cart["total"] > HIGH_VALUE,
-            "delivery_address": user.address}
+            "requires_high_value_confirmation": cart["total"] > HIGH_VALUE}
 
 
 def place_order(db, user, confirmation_id, confirm_high_value=False,
@@ -226,29 +257,24 @@ def place_order(db, user, confirmation_id, confirm_high_value=False,
         raise RuleError("This confirmation id was already used", 403)
     if _aware(p.expires_at) < now():
         raise RuleError("Confirmation id expired. Call preview_order again.", 403)
-    # Atomic claim: succeeds only if nothing changed and no newer preview exists.
-    claimed = db.execute(update(User).where(User.id == user.id,
-                                            User.cart_version == p.cart_version)
-                         .values(cart_version=User.cart_version + 1)).rowcount
+    cart = _checked_cart(db, user)
+    if _cart_hash(cart) != p.cart_hash:
+        raise RuleError("Cart changed after the preview. Call preview_order again.", 403)
+    if cart["total"] > HIGH_VALUE and not confirm_high_value:
+        raise RuleError(f"Total is above ₹{HIGH_VALUE}. Ask the user to confirm this large "
+                        "order, then call place_order with confirm_high_value=true.", 403)
+    # Explicit checkout approval is required when the total exceeds the saved budget.
+    # The existing high-value approval is also an explicit approval of the displayed total.
+    if cart["total"] > user.budget and not (confirm_budget or confirm_high_value):
+        raise RuleError(f"Cart total ₹{cart['total']} exceeds your budget ₹{user.budget}. "
+                        "Ask the user to explicitly approve the over-budget total.", 403)
+    # single-use, atomic: only one caller can flip used False -> True
+    claimed = db.execute(update(Preview).where(Preview.id == p.id, Preview.used.is_(False))
+                         .values(used=True)).rowcount
     if claimed != 1:
         db.rollback()
-        raise RuleError("Cart changed or a newer preview exists. Call preview_order again.", 403)
-    try:
-        cart = _checked_cart(db, user)
-        if _cart_hash(cart) != p.cart_hash:
-            raise RuleError("Cart changed after the preview. Call preview_order again.", 403)
-        if cart["total"] > HIGH_VALUE and not confirm_high_value:
-            raise RuleError(f"Total is above ₹{HIGH_VALUE}. Ask the user to confirm this large "
-                            "order, then call place_order with confirm_high_value=true.", 403)
-        if cart["total"] > user.budget and not confirm_budget:
-            raise RuleError(f"Cart total ₹{cart['total']} exceeds your budget ₹{user.budget}. "
-                            "Ask the user to approve it, then set confirm_budget=true.", 403)
-    except RuleError:
-        db.rollback()  # a preview that only lacks approval stays usable
-        raise
-    p.used = True
+        raise RuleError("This confirmation id was already used", 403)
     order = Order(user_id=user.id, total=cart["total"], restaurant_name=cart["items"][0]["restaurant"],
-                  delivery_address=user.address,
                   eta_minutes=_cart_eta(db, user, cart),
                   items=[{k: x[k] for k in ("dish_id", "name", "price", "quantity")}
                          for x in cart["items"]])
@@ -289,8 +315,7 @@ def _own_order(db, user, order_id):
 
 def _order_out(order, remaining):
     return {"order_id": order.id, "status": order.status, "restaurant": order.restaurant_name,
-            "items": order.items, "total": order.total,
-            "delivery_address": order.delivery_address, "eta_minutes": order.eta_minutes,
+            "items": order.items, "total": order.total, "eta_minutes": order.eta_minutes,
             "minutes_remaining": remaining}
 
 

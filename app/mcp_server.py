@@ -129,12 +129,13 @@ def search_restaurants(
     max_eta_minutes: Annotated[int | None, Field(gt=0)] = None,
     min_spice: Annotated[int, Field(ge=0, le=5)] = 0,
     limit: Annotated[int, Field(ge=1, le=20)] = 5,
+    query: Annotated[str | None, Field(description="Dish or restaurant name words, e.g. chicken biryani")] = None,
 ) -> list[RestaurantResult]:
     """Find open restaurants in the user's city with dishes that fit their diet and
     allergens. Each result lists its best matching dishes."""
     with _session() as (db, user):
         found = services.search(db, user, cuisine, veg_only, exclude_allergens, max_price,
-                                min_rating, max_eta_minutes, min_spice, limit)
+                                min_rating, max_eta_minutes, min_spice, limit, query)
         return [RestaurantResult(**r) for r in found]
 
 

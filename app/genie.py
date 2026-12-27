@@ -1,7 +1,9 @@
 """Genie LLM orchestration. All commerce rules remain in app.services."""
 import json
+import logging
 import os
 import re
+import traceback
 import uuid
 from datetime import datetime, timezone
 
@@ -12,6 +14,7 @@ from sqlalchemy.orm import Session
 from . import services
 from .models import GenieConversation, Preview, User, now
 
+log = logging.getLogger("twiggy.genie")
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
 
@@ -123,6 +126,31 @@ def _trim(history, limit=30):
     return recent[start:]
 
 
+def _clean_args(args):
+    """Models sometimes send nulls, or a list where text is expected."""
+    out = {k: v for k, v in args.items() if v is not None}
+    for key in ("query", "cuisine", "restaurant_id", "dish_id"):
+        if key in out:
+            v = out[key]
+            out[key] = " ".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
+    if isinstance(out.get("exclude_allergens"), str):
+        out["exclude_allergens"] = [x.strip() for x in out["exclude_allergens"].split(",") if x.strip()]
+    return out
+
+
+def _message(response):
+    """The model's message, or None when the provider sent an empty or malformed reply."""
+    choices = getattr(response, "choices", None)
+    return getattr(choices[0], "message", None) if choices else None
+
+
+def _where(exc):
+    """File and line in our own code, so an error can be located without exposing data."""
+    ours = [f for f in traceback.extract_tb(exc.__traceback__)
+            if os.path.dirname(os.path.abspath(f.filename)) == os.path.dirname(os.path.abspath(__file__))]
+    return f"{os.path.basename(ours[-1].filename)}:{ours[-1].lineno}" if ours else "unknown"
+
+
 def _run_tool(db: Session, user: User, name: str, args: dict):
     if name == "search_restaurants":
         found = services.search(db, user, **args)
@@ -167,6 +195,8 @@ def chat(db: Session, user: User, message: str, conversation_id: str | None):
     api_key, base_url, model = _provider()
     if not api_key:
         raise HTTPException(503, "Genie is not configured. Set GEMINI_API_KEY or OPENAI_API_KEY in your .env file.")
+    if not hasattr(services, "no_match_reason"):
+        raise HTTPException(503, "Deployment is incomplete: app/services.py is an older version than app/genie.py.")
     if conversation_id:
         conv = db.get(GenieConversation, conversation_id)
         if not conv or conv.user_id != user.id:
@@ -184,12 +214,19 @@ def chat(db: Session, user: User, message: str, conversation_id: str | None):
     tool_trace = []
     history.append({"role": "user", "content": message})
     client = OpenAI(api_key=api_key, base_url=base_url)
+    empty_replies = 0
     try:
         for _ in range(MAX_TOOL_ROUNDS):
             response = client.chat.completions.create(
                 model=model, messages=[{"role": "system", "content": SYSTEM_PROMPT}, *history],
                 tools=TOOLS, tool_choice="auto", temperature=0.2)
-            assistant = response.choices[0].message
+            assistant = _message(response)
+            if assistant is None:
+                log.warning("Empty reply from model %s", model)
+                empty_replies += 1
+                if empty_replies > 1:
+                    raise HTTPException(502, "The AI provider sent an empty reply. Please try again.")
+                continue
             if assistant.tool_calls:
                 history.append({"role": "assistant", "content": assistant.content,
                     "tool_calls": [_tool_call_out(c) for c in assistant.tool_calls]})
@@ -199,6 +236,7 @@ def chat(db: Session, user: User, message: str, conversation_id: str | None):
                         args = json.loads(call.function.arguments or "{}")
                         if not isinstance(args, dict):
                             raise ValueError("Tool arguments must be a JSON object")
+                        args = _clean_args(args)
                         if call.function.name not in {t["function"]["name"] for t in TOOLS}:
                             raise ValueError("Tool is not permitted")
                         result = _run_tool(db, user, call.function.name, args)
@@ -225,4 +263,5 @@ def chat(db: Session, user: User, message: str, conversation_id: str | None):
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, f"Genie provider error: {type(exc).__name__}") from exc
+        log.exception("Genie failed")  # full details appear in the Vercel logs
+        raise HTTPException(502, f"Genie error: {type(exc).__name__} at {_where(exc)}") from exc

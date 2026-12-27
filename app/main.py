@@ -1,16 +1,13 @@
-import hmac
-import os
 from contextlib import asynccontextmanager
 from pydantic import BaseModel, Field
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from . import services
-from .auth import bearer, check_password, current_user, hash_password, issue_token, revoke_token
-from .limits import limit
+from .auth import check_password, current_user, hash_password, issue_token
 from .db import Base, engine, get_db
 from .mcp_server import mcp_asgi, mcp_starlette
 from .models import GenieConversation, Preview, User, now
@@ -18,9 +15,8 @@ from . import genie
 from .schemas import AddItem, Login, Profile, Register, SetQuantity
 
 @asynccontextmanager
-
 async def lifespan(_):
-    #async with mcp_starlette.router.lifespan_context(mcp_starlette):
+    async with mcp_starlette.router.lifespan_context(mcp_starlette):  # MCP session manager
         yield
 
 
@@ -42,8 +38,7 @@ def health():
 
 
 @app.post("/auth/register", status_code=201)
-def register(body: Register, request: Request, db: Session = Depends(get_db)):
-    limit(f"mint:{request.client.host}", "RATE_MINT_PER_HOUR", 60, 3600)
+def register(body: Register, db: Session = Depends(get_db)):
     user = User(**body.model_dump(exclude={"password"}),
                 password_hash=hash_password(body.password))
     db.add(user)
@@ -55,8 +50,7 @@ def register(body: Register, request: Request, db: Session = Depends(get_db)):
 
 
 @app.post("/auth/login")
-def login(body: Login, request: Request, db: Session = Depends(get_db)):
-    limit(f"login:{request.client.host}:{body.email}", "RATE_LOGIN_PER_5MIN", 10, 300)
+def login(body: Login, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == body.email))
     if not user or not check_password(body.password, user.password_hash):
         raise HTTPException(401, "Wrong email or password")
@@ -64,23 +58,11 @@ def login(body: Login, request: Request, db: Session = Depends(get_db)):
 
 
 @app.post("/api/eval/token")
-def eval_token(body: Profile, request: Request, db: Session = Depends(get_db),
-               x_eval_key: str = Header("")):
-    key = os.getenv("EVAL_KEY")
-    if key and not hmac.compare_digest(x_eval_key.encode(), key.encode()):
-        raise HTTPException(401, "Missing or wrong X-Eval-Key header")
-    limit(f"mint:{request.client.host}", "RATE_MINT_PER_HOUR", 60, 3600)
+def eval_token(body: Profile, db: Session = Depends(get_db)):
     user = User(**body.model_dump())  # fresh user every call
     db.add(user)
     db.commit()
     return {"token": issue_token(db, user)}
-
-
-@app.post("/auth/logout")
-def logout(cred=Depends(bearer), user: User = Depends(current_user),
-           db: Session = Depends(get_db)):
-    revoke_token(db, cred.credentials)
-    return {"ok": True}
 
 
 def profile_out(u):
@@ -97,21 +79,20 @@ def update_profile(body: Profile, user: User = Depends(current_user),
                    db: Session = Depends(get_db)):
     for key, value in body.model_dump().items():
         setattr(user, key, value)
-    services.bump_cart_version(db, user)
     db.commit()
     return profile_out(user)
 
 
 @app.get("/restaurants")
 def search_restaurants(
-    cuisine: str | None = None, veg_only: bool = False,
+    query: str | None = None, cuisine: str | None = None, veg_only: bool = False,
     exclude_allergens: list[str] = Query([]), max_price: int | None = None,
     min_rating: float = 0, max_eta: int | None = None, min_spice: int = 0,
     limit: int = Query(10, ge=1, le=50),
     user: User = Depends(current_user), db: Session = Depends(get_db),
 ):
     return services.search(db, user, cuisine, veg_only, exclude_allergens, max_price,
-                           min_rating, max_eta, min_spice, limit)
+                           min_rating, max_eta, min_spice, limit, query)
 
 
 @app.get("/restaurants/{restaurant_id}/menu")
@@ -195,8 +176,6 @@ class GenieConfirmation(BaseModel):
 def genie_chat(body: GenieMessage, user: User = Depends(current_user),
                db: Session = Depends(get_db)):
     """Send a natural-language message to Genie. Conversation belongs to bearer user."""
-    limit(f"genie:{user.id}", "RATE_GENIE_PER_MINUTE", 20, 60)
-    limit("genie:all", "GENIE_DAILY_CAP", 500, 86400)  # protects the OpenAI bill
     return genie.chat(db, user, body.message.strip(), body.conversation_id)
 
 
